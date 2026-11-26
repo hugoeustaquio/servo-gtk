@@ -2,6 +2,10 @@
 
 A GTK4 library that embeds the Servo web engine.
 
+This is a vibecode fork of it that can freed up resources when its not visible,
+allowing multi-tab browsers to consume less resources.
+
+
 ## Features
 
 - GTK4-based web browser widget

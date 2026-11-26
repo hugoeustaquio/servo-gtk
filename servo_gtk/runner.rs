@@ -11,15 +11,17 @@
 //! process was spawned as a runner, control is handed off here and never
 //! returns to the normal application startup path.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use core::time::Duration;
 use dpi::PhysicalSize;
-use embedder_traits::{ContextMenuItem, WebViewPoint, WebViewVector};
+use embedder_traits::{ContextMenuItem, EventLoopWaker, WebViewPoint, WebViewVector};
 use euclid::{Point2D, Scale};
 use keyboard_types::{Code, Key, KeyState, Location, Modifiers, NamedKey};
 use prost::Message;
@@ -38,7 +40,6 @@ use servo::{
 use servo::{RenderingContext, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate};
 use std::str::FromStr;
 use std::sync::mpsc;
-use std::sync::mpsc::Receiver;
 use std::thread;
 use url::Url;
 
@@ -207,6 +208,10 @@ struct ServoWebViewDelegate {
     /// `CreateWebView` event so a real top-level window can host it, then drop
     /// the auxiliary view.
     popups: Rc<PopupState>,
+    /// Whether the host GTK `WebView` is currently mapped/visible on screen.
+    visible: Rc<Cell<bool>>,
+    /// Set when Servo produced a frame while hidden so we repaint once shown again.
+    dirty_while_hidden: Rc<Cell<bool>>,
 }
 
 /// State tracking auxiliary popup WebViews and the id of the main one.
@@ -233,6 +238,8 @@ impl ServoWebViewDelegate {
         event_pipe: EventPipe,
         pending: &PendingState,
         popups: Rc<PopupState>,
+        visible: Rc<Cell<bool>>,
+        dirty_while_hidden: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             rendering_context,
@@ -243,12 +250,12 @@ impl ServoWebViewDelegate {
             pending_permissions: pending.permissions.clone(),
             pending_context_menus: pending.context_menus.clone(),
             popups,
+            visible,
+            dirty_while_hidden,
         }
     }
-}
 
-impl WebViewDelegate for ServoWebViewDelegate {
-    fn notify_new_frame_ready(&self, webview: WebView) {
+    fn paint_and_send_frame(&self, webview: &WebView) {
         let size = self.rendering_context.size2d().to_i32();
         let viewport_rect = DeviceIntRect::from_origin_and_size(Point2D::origin(), size);
         webview.paint();
@@ -268,6 +275,16 @@ impl WebViewDelegate for ServoWebViewDelegate {
             };
             let _ = self.event_pipe.send(event);
         }
+    }
+}
+
+impl WebViewDelegate for ServoWebViewDelegate {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        if !self.visible.get() {
+            self.dirty_while_hidden.set(true);
+            return;
+        }
+        self.paint_and_send_frame(&webview);
     }
 
     fn notify_cursor_changed(&self, _webview: servo::WebView, cursor: servo::Cursor) {
@@ -569,8 +586,56 @@ fn init_crypto() {
         .expect("Error initializing crypto provider");
 }
 
-fn spawn_stdin_channel() -> Receiver<ServoAction> {
-    let (tx, rx) = mpsc::channel::<ServoAction>();
+enum RunnerMessage {
+    Action(ServoAction),
+    Wake,
+    StdinClosed,
+}
+
+#[derive(Clone)]
+struct ChannelWaker {
+    tx: mpsc::Sender<RunnerMessage>,
+    pending: Arc<AtomicBool>,
+}
+
+impl ChannelWaker {
+    fn new(tx: mpsc::Sender<RunnerMessage>) -> (Self, Arc<AtomicBool>) {
+        let pending = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                tx,
+                pending: pending.clone(),
+            },
+            pending,
+        )
+    }
+}
+
+impl EventLoopWaker for ChannelWaker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(self.clone())
+    }
+
+    fn wake(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(RunnerMessage::Wake);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal() {
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGKILL: usize = 9;
+    unsafe extern "C" {
+        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    }
+    unsafe {
+        prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+    }
+}
+
+fn spawn_stdin_channel(tx: mpsc::Sender<RunnerMessage>) {
     thread::spawn(move || {
         let mut stdin = io::stdin();
         loop {
@@ -586,13 +651,13 @@ fn spawn_stdin_channel() -> Receiver<ServoAction> {
             }
 
             if let Ok(action) = ServoAction::decode_from_slice(&msg_buf)
-                && tx.send(action).is_err()
+                && tx.send(RunnerMessage::Action(action)).is_err()
             {
                 break;
             }
         }
+        let _ = tx.send(RunnerMessage::StdinClosed);
     });
-    rx
 }
 
 fn convert_location(proto_location: crate::proto_ipc::Location) -> Location {
@@ -805,6 +870,13 @@ fn push_coalesced_input(pending: &mut Vec<servo_action::Action>, action: ServoAc
             last.dy += new.dy;
             return;
         }
+        (
+            Some(servo_action::Action::SetVisible(last)),
+            servo_action::Action::SetVisible(new),
+        ) => {
+            last.visible = new.visible;
+            return;
+        }
         _ => {}
     }
 
@@ -814,9 +886,13 @@ fn push_coalesced_input(pending: &mut Vec<servo_action::Action>, action: ServoAc
 /// Run the Servo runner event loop. This blocks until a shutdown action is
 /// received or the IPC pipes are closed.
 pub fn run() {
-    /// How long an otherwise idle iteration waits for input before
-    /// spinning the Servo event loop again.
-    const SPIN_INTERVAL: Duration = Duration::from_millis(5);
+    #[cfg(target_os = "linux")]
+    arm_parent_death_signal();
+
+    /// Fallback wake interval for flushing buffered log messages when both
+    /// Servo and stdin are completely idle. Active work wakes immediately via
+    /// [`ChannelWaker`] (`EventLoopWaker`).
+    const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
 
     let (event_logger, log_receiver) = EventLogger::new();
 
@@ -856,7 +932,13 @@ pub fn run() {
     // ours is registered (and its GResource bundle available) first.
     crate::resource_reader::ensure_registered();
 
-    let servo_builder = ServoBuilder::default().opts(opts);
+    let (tx, receiver) = mpsc::channel::<RunnerMessage>();
+    let (waker, wake_pending) = ChannelWaker::new(tx.clone());
+    spawn_stdin_channel(tx);
+
+    let servo_builder = ServoBuilder::default()
+        .opts(opts)
+        .event_loop_waker(Box::new(waker));
     let servo = servo_builder.build();
 
     // User content manager: backs the parent-side servo_gtk::UserContentManager
@@ -866,15 +948,19 @@ pub fn run() {
     let event_pipe = EventPipe::from_stdout();
     let pending_state = PendingState::default();
     let popups = Rc::new(PopupState::default());
+    let visible = Rc::new(Cell::new(true));
+    let dirty_while_hidden = Rc::new(Cell::new(false));
     let delegate = Rc::new(ServoWebViewDelegate::new(
         rendering_context.clone(),
         event_pipe.clone(),
         &pending_state,
         popups.clone(),
+        visible.clone(),
+        dirty_while_hidden.clone(),
     ));
 
     let webview = WebViewBuilder::new(&servo, rendering_context)
-        .delegate(delegate)
+        .delegate(delegate.clone())
         .user_content_manager(user_content_manager.clone())
         .build();
 
@@ -888,9 +974,9 @@ pub fn run() {
     // features store their Servo request objects in analogous maps.
     let mut pending_pings: PendingRequests<()> = PendingRequests::new();
 
-    let receiver = spawn_stdin_channel();
+    let mut need_spin = true;
 
-    'event_loop: loop {
+    loop {
         // Process queued log messages
         while let Ok(log_message) = log_receiver.try_recv() {
             let event = ServoEvent {
@@ -899,15 +985,42 @@ pub fn run() {
             let _ = event_pipe.send(event);
         }
 
-        // Block briefly for input, then drain everything else already queued.
+        // Wait for either an IPC action from GTK or a Servo EventLoopWaker wake.
         let mut pending = Vec::new();
-        match receiver.recv_timeout(SPIN_INTERVAL) {
-            Ok(action) => push_coalesced_input(&mut pending, action),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let mut stdin_closed = false;
+        if !need_spin {
+            match receiver.recv_timeout(IDLE_FALLBACK_INTERVAL) {
+                Ok(RunnerMessage::Action(action)) => {
+                    push_coalesced_input(&mut pending, action);
+                    need_spin = true;
+                }
+                Ok(RunnerMessage::Wake) => {
+                    need_spin = true;
+                }
+                Ok(RunnerMessage::StdinClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stdin_closed = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
-        while let Ok(action) = receiver.try_recv() {
-            push_coalesced_input(&mut pending, action);
+        while let Ok(msg) = receiver.try_recv() {
+            match msg {
+                RunnerMessage::Action(action) => {
+                    push_coalesced_input(&mut pending, action);
+                    need_spin = true;
+                }
+                RunnerMessage::Wake => {
+                    need_spin = true;
+                }
+                RunnerMessage::StdinClosed => {
+                    stdin_closed = true;
+                }
+            }
+        }
+
+        if stdin_closed {
+            log::info!("Parent IPC closed; exiting servo runner");
+            std::process::exit(0);
         }
 
         for action_type in pending {
@@ -1081,7 +1194,7 @@ pub fn run() {
                 }
                 servo_action::Action::Shutdown(_) => {
                     log::info!("Shutting down servo");
-                    break 'event_loop;
+                    std::process::exit(0);
                 }
                 servo_action::Action::AddUserScript(add_user_script) => {
                     log::info!(
@@ -1163,6 +1276,17 @@ pub fn run() {
                         event: Some(servo_event::Event::PingRequest(PingRequest { request_id })),
                     };
                     let _ = event_pipe.send(event);
+                }
+                servo_action::Action::SetVisible(set_visible) => {
+                    let was_visible = visible.replace(set_visible.visible);
+                    if set_visible.visible && !was_visible {
+                        webview.show();
+                        if dirty_while_hidden.replace(false) {
+                            delegate.paint_and_send_frame(&webview);
+                        }
+                    } else if !set_visible.visible && was_visible {
+                        webview.hide();
+                    }
                 }
                 servo_action::Action::Response(response) => {
                     let request_id = response.request_id;
@@ -1249,8 +1373,12 @@ pub fn run() {
             }
         }
 
-        // Spin servo event loop
-        servo.spin_event_loop();
+        // Spin servo event loop only when woken by Servo or an IPC action.
+        if need_spin {
+            need_spin = false;
+            wake_pending.store(false, Ordering::Release);
+            servo.spin_event_loop();
+        }
 
         // Surface any auxiliary popup WebViews whose destination URL is now
         // known. We do not render them (single rendering context), so we hand

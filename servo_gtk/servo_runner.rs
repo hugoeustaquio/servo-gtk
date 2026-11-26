@@ -98,7 +98,10 @@ impl ServoRunner {
                         .read_all_future(len_buf, glib::Priority::DEFAULT)
                         .await
                     {
-                        Ok((len_buf, _, _)) => {
+                        Ok((len_buf, bytes_read, err)) => {
+                            if err.is_some() || bytes_read < 4 {
+                                break;
+                            }
                             let len = u32::from_le_bytes([
                                 len_buf[0], len_buf[1], len_buf[2], len_buf[3],
                             ]) as usize;
@@ -109,7 +112,10 @@ impl ServoRunner {
                                 .read_all_future(msg_buf, glib::Priority::DEFAULT)
                                 .await
                             {
-                                Ok((msg_buf, _, _)) => {
+                                Ok((msg_buf, bytes_read, err)) => {
+                                    if err.is_some() || bytes_read < len {
+                                        break;
+                                    }
                                     if let Ok(event) = ServoEvent::decode_from_slice(&msg_buf)
                                         && event_sender.send(event).await.is_err()
                                     {
@@ -403,6 +409,14 @@ impl ServoRunner {
         self.send_action(ServoAction {
             action: Some(servo_action::Action::SetHidpiScaleFactor(
                 crate::proto_ipc::SetHidpiScaleFactor { scale },
+            )),
+        });
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.send_action(ServoAction {
+            action: Some(servo_action::Action::SetVisible(
+                crate::proto_ipc::SetVisible { visible },
             )),
         });
     }

@@ -15,7 +15,6 @@ use glib::translate::*;
 use gtk::gdk;
 use gtk::prelude::*;
 use gtk::{glib, subclass::prelude::*};
-use image::RgbaImage;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -138,11 +137,27 @@ mod imp {
 
             let obj_weak = self.obj().downgrade();
             glib::spawn_future_local(async move {
-                while let Ok(event) = event_receiver.recv().await {
-                    if let Some(obj) = obj_weak.upgrade() {
-                        obj.process_servo_event(event);
-                    } else {
+                while let Ok(first) = event_receiver.recv().await {
+                    let Some(obj) = obj_weak.upgrade() else {
                         break;
+                    };
+                    // Drain any already-queued events so if multiple FrameReady
+                    // messages piled up, we skip stale intermediate frames while
+                    // preserving ordering of all non-frame events.
+                    let mut latest_frame: Option<ServoEvent> = None;
+                    let mut pending = vec![first];
+                    while let Ok(ev) = event_receiver.try_recv() {
+                        pending.push(ev);
+                    }
+                    for ev in pending {
+                        if matches!(ev.event, Some(servo_event::Event::FrameReady(_))) {
+                            latest_frame = Some(ev);
+                        } else {
+                            obj.process_servo_event(ev);
+                        }
+                    }
+                    if let Some(frame) = latest_frame {
+                        obj.process_servo_event(frame);
                     }
                 }
             });
@@ -299,13 +314,27 @@ mod imp {
         }
 
         fn dispose(&self) {
-            if let Some(servo) = self.servo_runner.borrow().as_ref() {
+            if let Some(servo) = self.servo_runner.borrow_mut().take() {
                 servo.shutdown();
             }
         }
     }
 
     impl WidgetImpl for WebView {
+        fn map(&self) {
+            self.parent_map();
+            if let Some(servo) = self.servo_runner.borrow().as_ref() {
+                servo.set_visible(true);
+            }
+        }
+
+        fn unmap(&self) {
+            if let Some(servo) = self.servo_runner.borrow().as_ref() {
+                servo.set_visible(false);
+            }
+            self.parent_unmap();
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             if let Some(texture) = self.memory_texture.borrow().as_ref() {
                 let bounds = gtk::graphene::Rect::new(
@@ -945,22 +974,21 @@ impl WebView {
 
         match event_type {
             servo_event::Event::FrameReady(frame_ready) => {
-                let rgba_image = RgbaImage::from_raw(
-                    frame_ready.width,
-                    frame_ready.height,
-                    frame_ready.rgba_data,
-                )
-                .unwrap();
+                let expected_len = (frame_ready.width as usize)
+                    .saturating_mul(frame_ready.height as usize)
+                    .saturating_mul(4);
+                if expected_len == 0 || frame_ready.rgba_data.len() != expected_len {
+                    return;
+                }
 
                 let imp = self.imp();
-
-                let bytes = glib::Bytes::from(&rgba_image.as_raw()[..]);
+                let bytes = glib::Bytes::from_owned(frame_ready.rgba_data);
                 let texture = gdk::MemoryTexture::new(
-                    rgba_image.width() as i32,
-                    rgba_image.height() as i32,
+                    frame_ready.width as i32,
+                    frame_ready.height as i32,
                     gdk::MemoryFormat::R8g8b8a8,
                     &bytes,
-                    (rgba_image.width() * 4) as usize,
+                    (frame_ready.width * 4) as usize,
                 );
 
                 imp.memory_texture.replace(Some(texture));

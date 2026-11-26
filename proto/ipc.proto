@@ -38,7 +38,16 @@ message ServoAction {
     // Initiate a request/response round trip for testing the channel end to
     // end. The runner replies with a PingRequest event.
     Ping ping = 28;
+    // Notify the runner whether its host WebView widget is currently mapped
+    // and visible on screen so hidden background tabs can pause painting and
+    // frame readback.
+    SetVisible set_visible = 29;
   }
+}
+
+// Visibility state of the host WebView widget.
+message SetVisible {
+  bool visible = 1;
 }
 
 // See ServoAction.ping.
