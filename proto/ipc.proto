@@ -42,7 +42,14 @@ message ServoAction {
     // and visible on screen so hidden background tabs can pause painting and
     // frame readback.
     SetVisible set_visible = 29;
+    // Load or reload ABP-like adblock filter lists from a directory on disk.
+    SetAdblockDir set_adblock_dir = 30;
   }
+}
+
+// Directory containing ABP-like adblock filter list files.
+message SetAdblockDir {
+  string path = 1;
 }
 
 // Visibility state of the host WebView widget.

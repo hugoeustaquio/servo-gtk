@@ -37,11 +37,17 @@ use servo::{
     DeviceIntRect, DeviceVector2D, InputEvent, KeyboardEvent, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseMoveEvent, Opts, Scroll, ServoBuilder,
 };
-use servo::{RenderingContext, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate};
+use servo::{
+    RenderingContext, SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder,
+    WebViewDelegate,
+};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::mpsc;
 use std::thread;
 use url::Url;
+
+use crate::adblock::AdblockEngine;
 
 use crate::proto_ipc::{
     CursorChanged, FileChooserRequest, FrameReady, LoadEnd, LoadStart, LogLevel, LogMessage,
@@ -225,6 +231,8 @@ struct ServoWebViewDelegate {
     visible: Rc<Cell<bool>>,
     /// Set when Servo produced a frame while hidden so we repaint once shown again.
     dirty_while_hidden: Rc<Cell<bool>>,
+    /// Active ABP-like adblock filter engine consulted on every resource request.
+    adblock: Rc<RefCell<AdblockEngine>>,
 }
 
 /// State tracking auxiliary popup WebViews and the id of the main one.
@@ -253,6 +261,7 @@ impl ServoWebViewDelegate {
         popups: Rc<PopupState>,
         visible: Rc<Cell<bool>>,
         dirty_while_hidden: Rc<Cell<bool>>,
+        adblock: Rc<RefCell<AdblockEngine>>,
     ) -> Self {
         Self {
             rendering_context,
@@ -265,6 +274,7 @@ impl ServoWebViewDelegate {
             popups,
             visible,
             dirty_while_hidden,
+            adblock,
         }
     }
 
@@ -292,6 +302,24 @@ impl ServoWebViewDelegate {
 }
 
 impl WebViewDelegate for ServoWebViewDelegate {
+    fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        let blocked = {
+            let engine = self.adblock.borrow();
+            let req = load.request();
+            engine.should_block(
+                req.url.as_str(),
+                req.referrer_url.as_ref().map(|u| u.as_str()),
+                &format!("{:?}", req.destination),
+            )
+        };
+        if blocked {
+            let url = load.request().url.clone();
+            log::debug!("Adblock blocked resource: {url}");
+            let response = embedder_traits::WebResourceResponse::new(url);
+            load.intercept(response).cancel();
+        }
+    }
+
     fn notify_new_frame_ready(&self, webview: WebView) {
         if !self.visible.get() {
             self.dirty_while_hidden.set(true);
@@ -966,6 +994,7 @@ pub fn run() {
     let popups = Rc::new(PopupState::default());
     let visible = Rc::new(Cell::new(true));
     let dirty_while_hidden = Rc::new(Cell::new(false));
+    let adblock = Rc::new(RefCell::new(AdblockEngine::new()));
     let delegate = Rc::new(ServoWebViewDelegate::new(
         rendering_context.clone(),
         event_pipe.clone(),
@@ -973,6 +1002,7 @@ pub fn run() {
         popups.clone(),
         visible.clone(),
         dirty_while_hidden.clone(),
+        adblock.clone(),
     ));
 
     let webview = WebViewBuilder::new(&servo, rendering_context)
@@ -985,6 +1015,7 @@ pub fn run() {
     // not provide natively (it only supports removal by individual handle).
     let mut user_scripts: Vec<Rc<UserScript>> = Vec::new();
     let mut user_style_sheets: Vec<Rc<UserStyleSheet>> = Vec::new();
+    let mut adblock_style_sheet: Option<Rc<UserStyleSheet>> = None;
 
     // Outstanding round-trip test requests (Task 5 primitive). Real delegate
     // features store their Servo request objects in analogous maps.
@@ -1298,6 +1329,26 @@ pub fn run() {
                     let was_visible = visible.replace(set_visible.visible);
                     if set_visible.visible && !was_visible && dirty_while_hidden.replace(false) {
                         repaint_after_spin = true;
+                    }
+                }
+                servo_action::Action::SetAdblockDir(set_adblock) => {
+                    let engine = AdblockEngine::load_from_dir(Path::new(&set_adblock.path));
+                    let css = engine.cosmetic_css();
+                    log::info!(
+                        "Loaded {} adblock rules from {}",
+                        engine.rule_count(),
+                        set_adblock.path
+                    );
+                    *adblock.borrow_mut() = engine;
+                    if let Some(old) = adblock_style_sheet.take() {
+                        user_content_manager.remove_stylesheet(old);
+                    }
+                    if !css.is_empty()
+                        && let Ok(url) = Url::parse("about:adblock-cosmetic")
+                    {
+                        let sheet = Rc::new(UserStyleSheet::new(css, url));
+                        user_content_manager.add_stylesheet(sheet.clone());
+                        adblock_style_sheet = Some(sheet);
                     }
                 }
                 servo_action::Action::Response(response) => {

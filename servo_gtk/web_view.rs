@@ -32,6 +32,33 @@ fn logical_to_device(value: f64, scale: f64) -> f64 {
     value * if scale > 0.0 { scale } else { 1.0 }
 }
 
+/// Convert GDK's [`gdk::ModifierType`] bitmask into [`keyboard_types::Modifiers`]
+/// bits expected by Servo. Passing raw `gdk::ModifierType::bits()` directly is
+/// wrong because bit positions differ (e.g. `GDK_SHIFT_MASK` is `0x01`, which
+/// equals `Modifiers::ALT` in `keyboard_types` and causes Servo inputs to drop
+/// shifted characters like `H` or `?`).
+fn gdk_modifiers_to_keyboard_types(state: gdk::ModifierType) -> u32 {
+    let mut mods = keyboard_types::Modifiers::empty();
+    if state.contains(gdk::ModifierType::SHIFT_MASK) {
+        mods |= keyboard_types::Modifiers::SHIFT;
+    }
+    if state.contains(gdk::ModifierType::LOCK_MASK) {
+        mods |= keyboard_types::Modifiers::CAPS_LOCK;
+    }
+    if state.contains(gdk::ModifierType::CONTROL_MASK) {
+        mods |= keyboard_types::Modifiers::CONTROL;
+    }
+    if state.contains(gdk::ModifierType::ALT_MASK) {
+        mods |= keyboard_types::Modifiers::ALT;
+    }
+    if state.contains(gdk::ModifierType::META_MASK)
+        || state.contains(gdk::ModifierType::SUPER_MASK)
+    {
+        mods |= keyboard_types::Modifiers::META;
+    }
+    mods.bits()
+}
+
 /// The state of a page load, delivered by the [`WebView::connect_load_changed`]
 /// signal.
 ///
@@ -232,7 +259,8 @@ mod imp {
                             imp.key_tables.key_from_keyval(keyval.into_glib())
                     {
                         info!("Pressed key {key:?} at location {location:?}");
-                        servo.key_press(key, is_character, location, keycode, state.bits());
+                        let modifiers = gdk_modifiers_to_keyboard_types(state);
+                        servo.key_press(key, is_character, location, keycode, modifiers);
                     }
                 }
                 glib::Propagation::Proceed
@@ -245,7 +273,8 @@ mod imp {
                         && let Some((key, is_character, location)) =
                             imp.key_tables.key_from_keyval(keyval.into_glib())
                     {
-                        servo.key_release(key, is_character, location, keycode, state.bits());
+                        let modifiers = gdk_modifiers_to_keyboard_types(state);
+                        servo.key_release(key, is_character, location, keycode, modifiers);
                     }
                 }
             });
@@ -469,6 +498,15 @@ impl WebView {
         let imp = self.imp();
         if let Some(servo) = imp.servo_runner.borrow().as_ref() {
             servo.go_forward();
+        }
+    }
+
+    /// Load or reload ABP-like adblock filter lists from `path` inside the
+    /// runner subprocess.
+    pub fn set_adblock_dir(&self, path: &str) {
+        let imp = self.imp();
+        if let Some(servo) = imp.servo_runner.borrow().as_ref() {
+            servo.set_adblock_dir(path);
         }
     }
 
@@ -1131,5 +1169,26 @@ mod tests {
     fn logical_to_device_treats_non_positive_scale_as_one() {
         assert_eq!(logical_to_device(100.0, 0.0), 100.0);
         assert_eq!(logical_to_device(100.0, -1.0), 100.0);
+    }
+
+    #[test]
+    fn gdk_modifiers_translate_to_keyboard_types_bits() {
+        use keyboard_types::Modifiers;
+
+        let shift = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::SHIFT_MASK,
+        ));
+        assert_eq!(shift, Modifiers::SHIFT);
+        assert!(!shift.contains(Modifiers::ALT));
+
+        let ctrl_alt = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK,
+        ));
+        assert_eq!(ctrl_alt, Modifiers::CONTROL | Modifiers::ALT);
+
+        let caps_super = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::LOCK_MASK | gdk::ModifierType::SUPER_MASK,
+        ));
+        assert_eq!(caps_super, Modifiers::CAPS_LOCK | Modifiers::META);
     }
 }

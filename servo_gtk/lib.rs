@@ -6,6 +6,7 @@
 /// GObject-Introspection consumers. Split into one submodule per class.
 #[path = "ffi/lib.rs"]
 pub mod ffi;
+pub mod adblock;
 pub mod key_tables;
 pub mod proto_ipc;
 mod resource_reader;

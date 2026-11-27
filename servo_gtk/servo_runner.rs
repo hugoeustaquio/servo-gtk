@@ -421,6 +421,16 @@ impl ServoRunner {
         });
     }
 
+    pub fn set_adblock_dir(&self, path: &str) {
+        self.send_action(ServoAction {
+            action: Some(servo_action::Action::SetAdblockDir(
+                crate::proto_ipc::SetAdblockDir {
+                    path: path.to_string(),
+                },
+            )),
+        });
+    }
+
     /// Start a request/response round trip that exercises the bidirectional
     /// IPC channel end to end. The runner replies with a `PingRequest` event,
     /// which the [`WebView`](crate::WebView) answers via
