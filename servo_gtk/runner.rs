@@ -169,6 +169,19 @@ impl EventPipe {
             .try_clone_to_owned()
             .expect("Failed to duplicate stdout");
 
+        // Redirect fd 1 (stdout) to fd 2 (stderr) so stray writes from Servo
+        // (such as `window.alert()` writing `ALERT:` to stdout) or C libraries
+        // cannot inject non-framed bytes into the binary protobuf IPC pipe.
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn dup2(oldfd: i32, newfd: i32) -> i32;
+            }
+            unsafe {
+                dup2(2, 1);
+            }
+        }
+
         Self {
             file: Rc::new(File::from(owned)),
         }
@@ -889,6 +902,10 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     arm_parent_death_signal();
 
+    // Claim the binary IPC stdout pipe immediately and redirect fd 1 -> stderr
+    // before Servo or any dependency spawns threads or writes to stdout.
+    let event_pipe = EventPipe::from_stdout();
+
     /// Fallback wake interval for flushing buffered log messages when both
     /// Servo and stdin are completely idle. Active work wakes immediately via
     /// [`ChannelWaker`] (`EventLoopWaker`).
@@ -945,7 +962,6 @@ pub fn run() {
     // API (user-script/style injection and the page->native message channel).
     let user_content_manager = Rc::new(UserContentManager::new(&servo));
 
-    let event_pipe = EventPipe::from_stdout();
     let pending_state = PendingState::default();
     let popups = Rc::new(PopupState::default());
     let visible = Rc::new(Cell::new(true));
@@ -1023,6 +1039,7 @@ pub fn run() {
             std::process::exit(0);
         }
 
+        let mut repaint_after_spin = false;
         for action_type in pending {
             match action_type {
                 servo_action::Action::LoadUrl(load_url) => {
@@ -1279,13 +1296,8 @@ pub fn run() {
                 }
                 servo_action::Action::SetVisible(set_visible) => {
                     let was_visible = visible.replace(set_visible.visible);
-                    if set_visible.visible && !was_visible {
-                        webview.show();
-                        if dirty_while_hidden.replace(false) {
-                            delegate.paint_and_send_frame(&webview);
-                        }
-                    } else if !set_visible.visible && was_visible {
-                        webview.hide();
+                    if set_visible.visible && !was_visible && dirty_while_hidden.replace(false) {
+                        repaint_after_spin = true;
                     }
                 }
                 servo_action::Action::Response(response) => {
@@ -1378,6 +1390,9 @@ pub fn run() {
             need_spin = false;
             wake_pending.store(false, Ordering::Release);
             servo.spin_event_loop();
+        }
+        if repaint_after_spin && visible.get() {
+            delegate.paint_and_send_frame(&webview);
         }
 
         // Surface any auxiliary popup WebViews whose destination URL is now
