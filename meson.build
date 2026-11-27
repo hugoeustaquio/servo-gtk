@@ -58,6 +58,8 @@ rust_sources = files(
   'Cargo.toml',
   'Cargo.lock',
   'build.rs',
+  'servo_gtk/adblock.rs',
+  'servo_gtk/cookie_merge.rs',
   'servo_gtk/ffi/lib.rs',
   'servo_gtk/ffi/user_content_manager.rs',
   'servo_gtk/ffi/web_view.rs',

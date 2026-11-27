@@ -128,7 +128,13 @@ impl AdblockEngine {
             }
             return;
         }
-        if line.contains("##") || line.contains("#@#") || line.contains("#?#") {
+        if line.contains("##")
+            || line.contains("#@#")
+            || line.contains("#?#")
+            || line.contains("#%#")
+            || line.contains("#$#")
+            || line.contains("#@$#")
+        {
             return;
         }
 
@@ -181,8 +187,18 @@ impl AdblockEngine {
     }
 
     /// Return `true` if the request for `url` should be blocked.
-    pub fn should_block(&self, url: &str, referrer_url: Option<&str>, destination: &str) -> bool {
-        if self.rule_count == 0 || is_exempt_scheme(url) {
+    ///
+    /// Top-level main-frame navigations (`is_main_frame == true`) are never
+    /// blocked by subresource filter rules so search URLs (e.g. searching for
+    /// "adblock") and direct navigation cannot break.
+    pub fn should_block(
+        &self,
+        url: &str,
+        referrer_url: Option<&str>,
+        destination: &str,
+        is_main_frame: bool,
+    ) -> bool {
+        if is_main_frame || self.rule_count == 0 || is_exempt_scheme(url) {
             return false;
         }
         let host = extract_host(url).unwrap_or("");
@@ -269,15 +285,7 @@ fn parse_options(raw: Option<&str>) -> Option<ParsedOptions> {
             "third-party" | "3p" => opts.third_party = Some(!neg),
             "first-party" | "1p" => opts.third_party = Some(neg),
             "match-case" => opts.match_case = !neg,
-            "badfilter" | "popup" | "csp" | "redirect" | "redirect-rule" | "removeparam" => {
-                return None;
-            }
-            _ if name.starts_with("csp=")
-                || name.starts_with("redirect")
-                || name.starts_with("removeparam=") =>
-            {
-                return None;
-            }
+            "important" | "all" => {}
             other => {
                 if let Some(bit) = option_type_bit(other) {
                     if neg {
@@ -285,6 +293,8 @@ fn parse_options(raw: Option<&str>) -> Option<ParsedOptions> {
                     } else {
                         opts.type_include |= bit;
                     }
+                } else if !neg {
+                    return None;
                 }
             }
         }
@@ -551,21 +561,24 @@ mod tests {
 ",
         );
 
-        assert!(engine.should_block("https://pubads.doubleclick.net/gampad", None, "Script"));
-        assert!(!engine.should_block("https://safe.doubleclick.net/ok.js", None, "Script"));
+        assert!(engine.should_block("https://pubads.doubleclick.net/gampad", None, "Script", false));
+        assert!(!engine.should_block("https://pubads.doubleclick.net/gampad", None, "Document", true));
+        assert!(!engine.should_block("https://safe.doubleclick.net/ok.js", None, "Script", false));
         assert!(engine.should_block(
             "https://tracker.example.com/p.js",
             Some("https://news.org/article"),
             "Script",
+            false,
         ));
         assert!(!engine.should_block(
             "https://tracker.example.com/p.js",
             Some("https://www.example.com/page"),
             "Script",
+            false,
         ));
-        assert!(engine.should_block("https://site.org/ads/banner_top.js", None, "Script"));
-        assert!(!engine.should_block("https://site.org/ads/banner_top.js", None, "Image"));
-        assert!(!engine.should_block("data:text/html,<h1>hi</h1>", None, "Document"));
+        assert!(engine.should_block("https://site.org/ads/banner_top.js", None, "Script", false));
+        assert!(!engine.should_block("https://site.org/ads/banner_top.js", None, "Image", false));
+        assert!(!engine.should_block("data:text/html,<h1>hi</h1>", None, "Document", false));
         assert!(engine.cosmetic_css().contains(".ad-banner { display: none !important; }"));
     }
 }

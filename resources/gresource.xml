@@ -1,9 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
   <gresource prefix="/com/servo-gtk">
+    <file>about-memory.html</file>
+    <file>badcert.html</file>
+    <file>crash.html</file>
     <file>debugger.js</file>
-    <file>rippy.png</file>
-    <file>public_domains.txt</file>
+    <file>directory-listing.html</file>
+    <file>gatt_blocklist.txt</file>
     <file>hsts_preload.fstmap</file>
+    <file>json-viewer.html</file>
+    <file>neterror.html</file>
+    <file>public_domains.txt</file>
+    <file>rippy.png</file>
   </gresource>
 </gresources>

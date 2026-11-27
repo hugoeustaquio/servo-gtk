@@ -8,11 +8,39 @@ use gio::prelude::*;
 use gio::{Subprocess, SubprocessFlags, SubprocessLauncher};
 use glib::{debug, error, info, warn};
 use prost::Message;
+use std::cell::Cell;
 use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Mutex;
 
 use crate::proto_ipc::{ServoAction, ServoEvent, servo_action};
 
 const G_LOG_DOMAIN: &str = "ServoGtk";
+
+static CONFIG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static USER_AGENT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Configure the directory passed via `SERVO_GTK_CONFIG_DIR` to spawned runner
+/// subprocesses for Servo session storage (cookies, cache, webstorage, HSTS).
+pub fn set_config_dir(path: PathBuf) {
+    if let Ok(mut slot) = CONFIG_DIR.lock() {
+        *slot = Some(path);
+    }
+}
+
+/// Configure the `User-Agent` string passed via `SERVO_GTK_USER_AGENT` to
+/// spawned runner subprocesses.
+pub fn set_user_agent(user_agent: String) {
+    if let Ok(mut slot) = USER_AGENT.lock() {
+        let trimmed = user_agent.trim();
+        *slot = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum LogLevel {
@@ -37,6 +65,7 @@ impl From<i32> for LogLevel {
 pub struct ServoRunner {
     frame_sender: async_channel::Sender<Vec<u8>>,
     event_receiver: async_channel::Receiver<ServoEvent>,
+    exited: Rc<Cell<bool>>,
     _subprocess: Subprocess,
 }
 
@@ -45,6 +74,16 @@ impl ServoRunner {
     pub fn new() -> Self {
         let launcher =
             SubprocessLauncher::new(SubprocessFlags::STDIN_PIPE | SubprocessFlags::STDOUT_PIPE);
+        if let Ok(slot) = CONFIG_DIR.lock()
+            && let Some(dir) = slot.as_ref()
+        {
+            launcher.setenv("SERVO_GTK_CONFIG_DIR", dir, true);
+        }
+        if let Ok(slot) = USER_AGENT.lock()
+            && let Some(ua) = slot.as_ref()
+        {
+            launcher.setenv("SERVO_GTK_USER_AGENT", ua, true);
+        }
 
         // Re-execute this same executable with a marker argument so it starts
         // as the Servo runner subprocess. The consuming application is
@@ -87,6 +126,8 @@ impl ServoRunner {
         ));
 
         // Async task to receive events from process
+        let exited = Rc::new(Cell::new(false));
+        let exited_reader = exited.clone();
         glib::spawn_future_local(glib::clone!(
             #[strong]
             stdout,
@@ -128,19 +169,26 @@ impl ServoRunner {
                         Err(_) => break,
                     }
                 }
+                exited_reader.set(true);
             }
         ));
 
         Self {
             frame_sender,
             event_receiver,
+            exited,
             _subprocess: subprocess,
         }
     }
 
+    /// Returns `true` while the runner subprocess IPC pipe is still open.
+    pub fn is_running(&self) -> bool {
+        !self.exited.get()
+    }
+
     fn send_action(&self, action: ServoAction) {
         // Encode into a length-prefixed frame and hand it to the single writer
-        // task, which writes frames sequentially. Ordering is preserved and
+        // task synchronously (unbounded channel). Ordering is preserved and
         // frames never interleave.
         let len = action.encoded_len();
         let mut framed = Vec::with_capacity(4 + len);
@@ -149,10 +197,7 @@ impl ServoRunner {
             .encode(&mut framed)
             .expect("encoding into a Vec cannot fail");
 
-        let sender = self.frame_sender.clone();
-        glib::spawn_future_local(async move {
-            let _ = sender.send(framed).await;
-        });
+        let _ = self.frame_sender.try_send(framed);
     }
 
     pub fn event_receiver(&self) -> async_channel::Receiver<ServoEvent> {

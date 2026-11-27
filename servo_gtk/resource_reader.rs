@@ -61,9 +61,13 @@ impl ResourceReaderMethods for ResourceReaderInstance {
     fn read(&self, res: ServoResource) -> Vec<u8> {
         let path = format!("/com/servo-gtk/{}", res.filename());
 
-        let bytes = gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE)
-            .unwrap_or_else(|_| panic!("Failed to read resource {path}"));
-        bytes.to_vec()
+        match gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE) {
+            Ok(bytes) => bytes.to_vec(),
+            Err(err) => {
+                log::error!("Failed to read resource {path}: {err}");
+                Vec::new()
+            }
+        }
     }
 
     fn sandbox_access_files(&self) -> Vec<PathBuf> {
@@ -72,5 +76,32 @@ impl ResourceReaderMethods for ResourceReaderInstance {
 
     fn sandbox_access_files_dirs(&self) -> Vec<PathBuf> {
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_servo_resources_are_bundled_in_gresource() {
+        ensure_registered();
+        let all = [
+            ServoResource::BluetoothBlocklist,
+            ServoResource::DomainList,
+            ServoResource::HstsPreloadList,
+            ServoResource::BadCertHTML,
+            ServoResource::NetErrorHTML,
+            ServoResource::BrokenImageIcon,
+            ServoResource::CrashHTML,
+            ServoResource::DirectoryListingHTML,
+            ServoResource::AboutMemoryHTML,
+            ServoResource::DebuggerJS,
+            ServoResource::JsonViewerHTML,
+        ];
+        for res in all {
+            let bytes = RESOURCE_READER.read(res);
+            assert!(!bytes.is_empty(), "resource returned empty bytes");
+        }
     }
 }

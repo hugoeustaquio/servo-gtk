@@ -6,10 +6,10 @@ edition = "2024"
 [lib]
 name = "servo_gtk"
 path = "servo_gtk/lib.rs"
-# `rlib` keeps the crate usable by Rust consumers and the in-repo examples;
-# `staticlib` produces `libservo_gtk.a`, the artifact the Meson C-API build
-# links whole into `libservo-gtk.so`.
-crate-type = ["rlib", "staticlib"]
+# Build as `rlib` by default so Rust consumers (like `nservo`) do not pay for
+# packing a ~550 MB C-ABI `staticlib` on every build. Meson builds pass
+# `--crate-type=staticlib` when producing `libservo-gtk.so`.
+crate-type = ["rlib"]
 
 [[example]]
 name = "browser"

@@ -255,7 +255,15 @@ message ServoEvent {
     // A context menu on web content (e.g. right-click). The UI should present
     // the menu and reply with a ServoResponse carrying a ContextMenuResponse.
     ContextMenuRequest context_menu_request = 15;
+    // Servo's built-in Firefox RDP DevTools server started listening on localhost.
+    DevtoolsServerStarted devtools_server_started = 16;
   }
+}
+
+// Notification that Servo's localhost DevTools RDP server is listening.
+message DevtoolsServerStarted {
+  uint32 port = 1;
+  string token = 2;
 }
 
 // See ServoEvent.ping_request.

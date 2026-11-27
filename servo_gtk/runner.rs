@@ -34,8 +34,9 @@ use servo::{
 use servo::{ConsoleLogLevel, UserContentManager, UserScript};
 use servo::{ContextMenu, EmbedderControl, FilePicker, SimpleDialog};
 use servo::{
-    DeviceIntRect, DeviceVector2D, InputEvent, KeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, Opts, Scroll, ServoBuilder,
+    AllowOrDenyRequest, DeviceIntRect, DeviceVector2D, InputEvent, KeyboardEvent, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Opts, Preferences, Scroll, ServoBuilder,
+    ServoDelegate,
 };
 use servo::{
     RenderingContext, SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder,
@@ -50,9 +51,9 @@ use url::Url;
 use crate::adblock::AdblockEngine;
 
 use crate::proto_ipc::{
-    CursorChanged, FileChooserRequest, FrameReady, LoadEnd, LoadStart, LogLevel, LogMessage,
-    PingRequest, ScriptDialogKind, ScriptDialogRequest, ScriptMessage, ServoAction, ServoEvent,
-    TitleChanged, UrlChanged, servo_action, servo_event,
+    CursorChanged, DevtoolsServerStarted, FileChooserRequest, FrameReady, LoadEnd, LoadStart,
+    LogLevel, LogMessage, PingRequest, ScriptDialogKind, ScriptDialogRequest, ScriptMessage,
+    ServoAction, ServoEvent, TitleChanged, UrlChanged, servo_action, servo_event,
 };
 
 /// Prefix used by the injected script-message shim when forwarding a page
@@ -203,6 +204,30 @@ impl EventPipe {
     }
 }
 
+struct RunnerServoDelegate {
+    event_pipe: EventPipe,
+}
+
+impl ServoDelegate for RunnerServoDelegate {
+    fn notify_devtools_server_started(&self, port: u16, token: String) {
+        log::info!("Servo DevTools RDP server listening on 127.0.0.1:{port}");
+        let event = ServoEvent {
+            event: Some(servo_event::Event::DevtoolsServerStarted(
+                DevtoolsServerStarted {
+                    port: u32::from(port),
+                    token,
+                },
+            )),
+        };
+        let _ = self.event_pipe.send(event);
+    }
+
+    fn request_devtools_connection(&self, request: AllowOrDenyRequest) {
+        // Server is bound strictly to 127.0.0.1; allow local debugger clients.
+        request.allow();
+    }
+}
+
 struct ServoWebViewDelegate {
     rendering_context: Rc<dyn RenderingContext>,
     event_pipe: EventPipe,
@@ -282,8 +307,10 @@ impl ServoWebViewDelegate {
         let size = self.rendering_context.size2d().to_i32();
         let viewport_rect = DeviceIntRect::from_origin_and_size(Point2D::origin(), size);
         webview.paint();
-        self.rendering_context.present();
 
+        // `RenderingContext::read_to_image` reads from the currently bound back
+        // buffer, so we must read before `present()` swaps the SwapChain;
+        // otherwise every single-frame update lags one frame behind.
         if let Some(rgba_image) = self.rendering_context.read_to_image(viewport_rect) {
             let width = rgba_image.width();
             let height = rgba_image.height();
@@ -298,6 +325,8 @@ impl ServoWebViewDelegate {
             };
             let _ = self.event_pipe.send(event);
         }
+
+        self.rendering_context.present();
     }
 }
 
@@ -310,6 +339,7 @@ impl WebViewDelegate for ServoWebViewDelegate {
                 req.url.as_str(),
                 req.referrer_url.as_ref().map(|u| u.as_str()),
                 &format!("{:?}", req.destination),
+                req.is_for_main_frame,
             )
         };
         if blocked {
@@ -953,20 +983,17 @@ pub fn run() {
         SoftwareRenderingContext::new(size).expect("Failed to create Software rendering context"),
     );
 
-    // Give Servo a persistent, per-user config directory. Without this, Servo
-    // falls back to a throwaway `tempfile` directory under /tmp for its storage
-    // engines (ClientStorage, WebStorage, cache), which is non-persistent and
-    // prone to a "unable to open database file" (SqliteFailure CannotOpen)
-    // warning when that temp dir is reaped before the storage thread opens it.
-    //
-    // We mirror servoshell's behaviour: compute a stable config dir, ensure it
-    // exists, and pass it through `Opts`. `glib::user_config_dir()` wraps
-    // `g_get_user_config_dir()` (respects XDG_CONFIG_HOME, defaults to
-    // ~/.config on Linux).
-    let config_dir = glib::user_config_dir().join("servo-gtk");
+    // Resolve Servo's session storage directory (cookies, cache, webstorage,
+    // HSTS, auth cache). Prefer `SERVO_GTK_CONFIG_DIR` when configured by the
+    // host app (e.g. `$TMPDIR/nservo`), falling back to `$XDG_CONFIG_HOME/servo-gtk`.
+    let config_dir = std::env::var_os("SERVO_GTK_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| glib::user_config_dir().join("servo-gtk"));
     if let Err(error) = std::fs::create_dir_all(&config_dir) {
         log::warn!("Failed to create servo-gtk config dir {config_dir:?}: {error}");
     }
+    let shutdown_config_dir = config_dir.clone();
 
     let opts = Opts {
         config_dir: Some(config_dir),
@@ -981,10 +1008,32 @@ pub fn run() {
     let (waker, wake_pending) = ChannelWaker::new(tx.clone());
     spawn_stdin_channel(tx);
 
+    // Pick an available ephemeral localhost port for Servo's built-in DevTools
+    // RDP server. Passing an explicit port avoids a Servo quirk where binding
+    // port 0 reports `0` instead of the OS-assigned port in OnDevtoolsStarted.
+    let mut prefs = Preferences::default();
+    if let Ok(ua) = std::env::var("SERVO_GTK_USER_AGENT") {
+        let trimmed = ua.trim();
+        if !trimmed.is_empty() {
+            prefs.user_agent = trimmed.to_string();
+        }
+    }
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0")
+        && let Ok(addr) = listener.local_addr()
+    {
+        drop(listener);
+        prefs.devtools_server_enabled = true;
+        prefs.devtools_server_listen_address = format!("127.0.0.1:{}", addr.port());
+    }
+
     let servo_builder = ServoBuilder::default()
         .opts(opts)
+        .preferences(prefs)
         .event_loop_waker(Box::new(waker));
     let servo = servo_builder.build();
+    servo.set_delegate(Rc::new(RunnerServoDelegate {
+        event_pipe: event_pipe.clone(),
+    }));
 
     // User content manager: backs the parent-side servo_gtk::UserContentManager
     // API (user-script/style injection and the page->native message channel).
@@ -1023,7 +1072,7 @@ pub fn run() {
 
     let mut need_spin = true;
 
-    loop {
+    'main_loop: loop {
         // Process queued log messages
         while let Ok(log_message) = log_receiver.try_recv() {
             let event = ServoEvent {
@@ -1066,8 +1115,8 @@ pub fn run() {
         }
 
         if stdin_closed {
-            log::info!("Parent IPC closed; exiting servo runner");
-            std::process::exit(0);
+            log::info!("Parent IPC closed; shutting down servo runner cleanly");
+            break 'main_loop;
         }
 
         let mut repaint_after_spin = false;
@@ -1241,8 +1290,8 @@ pub fn run() {
                     );
                 }
                 servo_action::Action::Shutdown(_) => {
-                    log::info!("Shutting down servo");
-                    std::process::exit(0);
+                    log::info!("Shutting down servo cleanly");
+                    break 'main_loop;
                 }
                 servo_action::Action::AddUserScript(add_user_script) => {
                     log::info!(
@@ -1472,6 +1521,26 @@ pub fn run() {
             });
         }
     }
+
+    // Watchdog prevents a hung Servo thread from keeping the subprocess alive.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(2));
+        std::process::exit(0);
+    });
+
+    // Serialize cookie_jar.json flushes across concurrently closing tabs and
+    // merge on-disk cookies so an idle tab never overwrites a logged-in tab.
+    let _jar_lock = crate::cookie_merge::CookieJarLock::acquire(&shutdown_config_dir);
+    let existing_jar = crate::cookie_merge::read_existing_cookie_jar(&shutdown_config_dir);
+    popups.aux.borrow_mut().clear();
+    drop(user_scripts);
+    drop(user_style_sheets);
+    drop(adblock_style_sheet);
+    drop(webview);
+    drop(user_content_manager);
+    drop(delegate);
+    drop(servo);
+    crate::cookie_merge::merge_flushed_cookie_jar(&shutdown_config_dir, existing_jar);
 }
 
 #[cfg(test)]

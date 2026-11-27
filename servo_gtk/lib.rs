@@ -7,6 +7,7 @@
 #[path = "ffi/lib.rs"]
 pub mod ffi;
 pub mod adblock;
+mod cookie_merge;
 pub mod key_tables;
 pub mod proto_ipc;
 mod resource_reader;
@@ -26,4 +27,21 @@ pub use web_view::{LoadEvent, WebView};
 /// immediately and normal application startup can proceed.
 pub fn run_as_runner_if_requested() {
     runner::run_if_requested();
+}
+
+/// Configure the directory where Servo runner subprocesses store session data
+/// (cookies, HTTP cache, webstorage, HSTS, auth cache).
+///
+/// Must be called before spawning any [`WebView`]. When unset, runners default
+/// to `$XDG_CONFIG_HOME/servo-gtk`.
+pub fn set_config_dir(path: std::path::PathBuf) {
+    servo_runner::set_config_dir(path);
+}
+
+/// Configure the HTTP `User-Agent` (and `navigator.userAgent`) used by newly
+/// spawned Servo runner subprocesses.
+///
+/// When unset or empty, runners fall back to Servo's built-in default.
+pub fn set_user_agent(user_agent: String) {
+    servo_runner::set_user_agent(user_agent);
 }

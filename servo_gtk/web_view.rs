@@ -88,6 +88,8 @@ mod imp {
         pub key_tables: KeyTables,
         /// The user content manager attached to this WebView, if any.
         pub user_content_manager: RefCell<Option<UserContentManager>>,
+        /// Localhost `(port, token)` of Servo's built-in DevTools RDP server once started.
+        pub devtools_endpoint: RefCell<Option<(u16, String)>>,
 
         /// The URI of the currently loaded page, or `None` if nothing has been
         /// loaded yet.
@@ -507,6 +509,48 @@ impl WebView {
         let imp = self.imp();
         if let Some(servo) = imp.servo_runner.borrow().as_ref() {
             servo.set_adblock_dir(path);
+        }
+    }
+
+    /// Return `(port, auth_token)` of Servo's localhost DevTools RDP server
+    /// once the runner subprocess has started it.
+    pub fn devtools_endpoint(&self) -> Option<(u16, String)> {
+        self.imp().devtools_endpoint.borrow().clone()
+    }
+
+    /// Ask this view's runner subprocess to shut down gracefully so Servo
+    /// flushes cookies and session storage to disk.
+    pub fn begin_shutdown(&self) {
+        if let Some(servo) = self.imp().servo_runner.borrow().as_ref() {
+            servo.shutdown();
+        }
+    }
+
+    /// Returns `true` if this view's runner subprocess is still running.
+    pub fn is_runner_running(&self) -> bool {
+        self.imp()
+            .servo_runner
+            .borrow()
+            .as_ref()
+            .is_some_and(|servo| servo.is_running())
+    }
+
+    /// Gracefully shut down all given `views` and pump the GLib main context
+    /// up to `timeout` so every runner flushes its cookies/storage before exit.
+    pub fn shutdown_views_and_wait(views: &[WebView], timeout: std::time::Duration) {
+        for view in views {
+            view.begin_shutdown();
+        }
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            while ctx.iteration(false) {}
+            if views.iter().all(|v| !v.is_runner_running())
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -1099,6 +1143,15 @@ impl WebView {
             }
             servo_event::Event::ContextMenuRequest(request) => {
                 self.show_context_menu(request);
+            }
+            servo_event::Event::DevtoolsServerStarted(info) => {
+                if let Ok(port) = u16::try_from(info.port)
+                    && port > 0
+                {
+                    self.imp()
+                        .devtools_endpoint
+                        .replace(Some((port, info.token)));
+                }
             }
         }
     }

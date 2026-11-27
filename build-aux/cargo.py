@@ -46,12 +46,18 @@ while i < len(output_and_flags):
 if target == "unknown":
     target = os.environ.get("CARGO_BUILD_TARGET", default=target)
 
+want_staticlib = command == "build" and any(o.endswith(".a") for o in output)
+cargo_subcommand = "rustc" if want_staticlib else command
+
 cmd = [
     "cargo",
-    command,
+    cargo_subcommand,
     "--manifest-path",
     os.path.join(source_dir, "Cargo.toml"),
 ]
+
+if want_staticlib:
+    cmd += ["--lib"]
 
 if build_dir != "unknown":
     cmd += ["--target-dir", build_dir]
@@ -68,6 +74,8 @@ if buildtype not in ("unknown", "debug", "plain"):
     cmd += ["--release"]
 
 cmd += cargo_extra_flags
+if want_staticlib:
+    cmd += ["--", "--crate-type=staticlib"]
 
 print('Calling cargo with "{}"'.format(cmd), flush=True)
 
