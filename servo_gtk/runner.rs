@@ -1071,6 +1071,10 @@ pub fn run() {
     let mut pending_pings: PendingRequests<()> = PendingRequests::new();
 
     let mut need_spin = true;
+    // Track last pointer position in device pixels so scroll events hit-test
+    // the scrollable element actually under the cursor (e.g. inner panes/devtools)
+    // instead of always targeting the top-left corner of the root document.
+    let mut last_pointer_pos = Point2D::new(10.0_f32, 10.0_f32);
 
     'main_loop: loop {
         // Process queued log messages
@@ -1159,8 +1163,9 @@ pub fn run() {
                 }
                 servo_action::Action::Motion(motion) => {
                     log::debug!("Mouse motion: ({}, {})", motion.x, motion.y);
+                    last_pointer_pos = Point2D::new(motion.x as f32, motion.y as f32);
                     webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
-                        WebViewPoint::Device(Point2D::new(motion.x as f32, motion.y as f32)),
+                        WebViewPoint::Device(last_pointer_pos),
                     )));
                 }
                 servo_action::Action::ButtonPress(button_press) => {
@@ -1170,6 +1175,7 @@ pub fn run() {
                         button_press.x,
                         button_press.y
                     );
+                    last_pointer_pos = Point2D::new(button_press.x as f32, button_press.y as f32);
                     let mouse_button = match button_press.button {
                         1 => MouseButton::Primary,
                         2 => MouseButton::Auxiliary,
@@ -1179,10 +1185,7 @@ pub fn run() {
                     webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
                         MouseButtonAction::Down,
                         mouse_button,
-                        WebViewPoint::Device(Point2D::new(
-                            button_press.x as f32,
-                            button_press.y as f32,
-                        )),
+                        WebViewPoint::Device(last_pointer_pos),
                     )));
                 }
                 servo_action::Action::ButtonRelease(button_release) => {
@@ -1278,15 +1281,12 @@ pub fn run() {
                 }
                 servo_action::Action::Scroll(scroll) => {
                     log::debug!("Scroll: dx={}, dy={}", scroll.dx, scroll.dy);
-                    // FIXME: 20 and 10 are random numbers that appear in
-                    // winit_minimal. We should properly understand it and
-                    // maybe add some constants
                     webview.notify_scroll_event(
                         Scroll::Delta(WebViewVector::Device(DeviceVector2D::new(
                             20.0 * scroll.dx as f32,
                             20.0 * scroll.dy as f32,
                         ))),
-                        WebViewPoint::Device(Point2D::new(10.0, 10.0)),
+                        WebViewPoint::Device(last_pointer_pos),
                     );
                 }
                 servo_action::Action::Shutdown(_) => {
