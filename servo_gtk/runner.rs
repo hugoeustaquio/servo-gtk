@@ -345,7 +345,7 @@ impl WebViewDelegate for ServoWebViewDelegate {
         if blocked {
             let url = load.request().url.clone();
             log::debug!("Adblock blocked resource: {url}");
-            let response = embedder_traits::WebResourceResponse::new(url);
+            let response = embedder_traits::WebResourceResponse::new(url.into_url());
             load.intercept(response).cancel();
         }
     }
@@ -644,7 +644,7 @@ fn load_status_to_event(status: LoadStatus, url: String) -> Option<ServoEvent> {
         LoadStatus::Started => Some(ServoEvent {
             event: Some(servo_event::Event::LoadStart(LoadStart { url })),
         }),
-        LoadStatus::Complete => Some(ServoEvent {
+        LoadStatus::Complete | LoadStatus::Stopped => Some(ServoEvent {
             event: Some(servo_event::Event::LoadEnd(LoadEnd { url })),
         }),
         LoadStatus::HeadParsed => None,

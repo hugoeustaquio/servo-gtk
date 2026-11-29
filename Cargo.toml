@@ -23,7 +23,7 @@ path = "examples/user_content.rs"
 gio = "0.22"
 glib = { version = "0.22", features = ["v2_74", "log_macros"] }
 gtk = { package="gtk4", version="0.11", features=["v4_12"] }
-servo = { git = "https://github.com/servo/servo.git", rev = "ad7630884664244e0c6dd9e6c20df564979d92ef", default-features = false, features = ["bundled_freetype", "clipboard", "js_jit"] }
+servo = { git = "https://github.com/servo/servo.git", rev = "ad7630884664244e0c6dd9e6c20df564979d92ef", default-features = false, features = ["bundled_freetype", "clipboard", "devtools", "harfrust", "js_jit"] }
 servo-embedder-traits = { git = "https://github.com/servo/servo.git", rev = "ad7630884664244e0c6dd9e6c20df564979d92ef" }
 epoxy = "0.1.0"
 libloading = "0.9"

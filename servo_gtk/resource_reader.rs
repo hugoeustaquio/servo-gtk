@@ -21,7 +21,7 @@
 
 use gio::Resource;
 use glib::Bytes;
-use servo::resources::{Resource as ServoResource, ResourceReaderMethods};
+use servo::resources::{Resource as ServoResource, ResourceBytes, ResourceReaderMethods};
 use std::path::PathBuf;
 use std::sync::Once;
 
@@ -58,14 +58,14 @@ pub(crate) fn ensure_registered() {
 }
 
 impl ResourceReaderMethods for ResourceReaderInstance {
-    fn read(&self, res: ServoResource) -> Vec<u8> {
+    fn read(&self, res: ServoResource) -> ResourceBytes {
         let path = format!("/com/servo-gtk/{}", res.filename());
 
         match gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE) {
-            Ok(bytes) => bytes.to_vec(),
+            Ok(bytes) => ResourceBytes::from_owner(bytes),
             Err(err) => {
                 log::error!("Failed to read resource {path}: {err}");
-                Vec::new()
+                ResourceBytes::from_static(&[])
             }
         }
     }
@@ -101,7 +101,7 @@ mod tests {
         ];
         for res in all {
             let bytes = RESOURCE_READER.read(res);
-            assert!(!bytes.is_empty(), "resource returned empty bytes");
+            assert!(!bytes.as_ref().is_empty(), "resource returned empty bytes");
         }
     }
 }
