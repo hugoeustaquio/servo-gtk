@@ -1173,7 +1173,8 @@ pub fn run() {
     let shutdown_config_dir = config_dir.clone();
 
     let opts = Opts {
-        config_dir: Some(config_dir),
+        storage_directory: Some(config_dir.clone()),
+        cache_directory: Some(config_dir),
         ..Default::default()
     };
 
