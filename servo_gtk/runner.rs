@@ -1190,6 +1190,7 @@ pub fn run() {
     // RDP server. Passing an explicit port avoids a Servo quirk where binding
     // port 0 reports `0` instead of the OS-assigned port in OnDevtoolsStarted.
     let mut prefs = Preferences::default();
+    enable_experimental_web_platform_features(&mut prefs);
     if let Ok(ua) = std::env::var("SERVO_GTK_USER_AGENT") {
         let trimmed = ua.trim();
         if !trimmed.is_empty() {
@@ -1728,6 +1729,32 @@ pub fn run() {
     crate::cookie_merge::merge_flushed_cookie_jar(&shutdown_config_dir, existing_jar);
 }
 
+/// Enable the same experimental web platform preferences activated by
+/// servoshell's `--enable-experimental-web-platform-features` flag.
+fn enable_experimental_web_platform_features(prefs: &mut Preferences) {
+    prefs.dom_async_clipboard_enabled = true;
+    prefs.dom_entries_api_enabled = true;
+    prefs.dom_exec_command_enabled = true;
+    prefs.dom_fontface_enabled = true;
+    prefs.dom_indexeddb_enabled = true;
+    prefs.dom_intersection_observer_enabled = true;
+    prefs.dom_navigator_protocol_handlers_enabled = true;
+    prefs.dom_notification_enabled = true;
+    prefs.dom_offscreen_canvas_enabled = true;
+    prefs.dom_permissions_enabled = true;
+    prefs.dom_sanitizer_enabled = true;
+    prefs.dom_storage_manager_api_enabled = true;
+    prefs.dom_webgl2_enabled = true;
+    prefs.dom_webgpu_enabled = true;
+    prefs.layout_css_aspect_ratio_enabled = true;
+    prefs.layout_css_backdrop_filter_enabled = true;
+    prefs.layout_css_columns_enabled = true;
+    prefs.layout_css_container_queries_enabled = true;
+    prefs.layout_css_ellipse_corners_enabled = true;
+    prefs.layout_css_font_variations_enabled = true;
+    prefs.layout_css_writing_mode_enabled = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1905,5 +1932,33 @@ mod tests {
         assert_eq!(pending.take(first), Some(()));
         let second = pending.insert(());
         assert_ne!(first, second, "a completed id must not be reused");
+    }
+
+    #[test]
+    fn experimental_web_platform_features_enables_all_servoshell_experimental_prefs() {
+        let mut prefs = Preferences::default();
+        enable_experimental_web_platform_features(&mut prefs);
+
+        assert!(prefs.dom_async_clipboard_enabled);
+        assert!(prefs.dom_entries_api_enabled);
+        assert!(prefs.dom_exec_command_enabled);
+        assert!(prefs.dom_fontface_enabled);
+        assert!(prefs.dom_indexeddb_enabled);
+        assert!(prefs.dom_intersection_observer_enabled);
+        assert!(prefs.dom_navigator_protocol_handlers_enabled);
+        assert!(prefs.dom_notification_enabled);
+        assert!(prefs.dom_offscreen_canvas_enabled);
+        assert!(prefs.dom_permissions_enabled);
+        assert!(prefs.dom_sanitizer_enabled);
+        assert!(prefs.dom_storage_manager_api_enabled);
+        assert!(prefs.dom_webgl2_enabled);
+        assert!(prefs.dom_webgpu_enabled);
+        assert!(prefs.layout_css_aspect_ratio_enabled);
+        assert!(prefs.layout_css_backdrop_filter_enabled);
+        assert!(prefs.layout_css_columns_enabled);
+        assert!(prefs.layout_css_container_queries_enabled);
+        assert!(prefs.layout_css_ellipse_corners_enabled);
+        assert!(prefs.layout_css_font_variations_enabled);
+        assert!(prefs.layout_css_writing_mode_enabled);
     }
 }
