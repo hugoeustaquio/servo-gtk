@@ -12,6 +12,7 @@
 //! returns to the normal application startup path.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
@@ -48,7 +49,10 @@ use std::sync::mpsc;
 use std::thread;
 use url::Url;
 
-use crate::adblock::AdblockEngine;
+use crate::adblock::{
+    AdblockEngine, collapse_blocked_elements_script, extract_host_owned,
+    is_collapsible_destination,
+};
 
 use crate::proto_ipc::{
     CursorChanged, DevtoolsServerStarted, FileChooserRequest, FrameReady, LoadEnd, LoadStart,
@@ -258,6 +262,152 @@ struct ServoWebViewDelegate {
     dirty_while_hidden: Rc<Cell<bool>>,
     /// Active ABP-like adblock filter engine consulted on every resource request.
     adblock: Rc<RefCell<AdblockEngine>>,
+    /// UserContentManager shared with the runner loop for per-site cosmetic stylesheets.
+    user_content_manager: Rc<UserContentManager>,
+    /// Tracks active global and per-site cosmetic stylesheets so only the current
+    /// host's domain-scoped rules are swapped on navigation.
+    adblock_cosmetic: Rc<RefCell<AdblockCosmeticState>>,
+    /// Per-page queue of blocked visual resource URLs (`<img>`/`<iframe>`/etc.) to auto-collapse.
+    collapse_queue: Rc<RefCell<CollapseQueue>>,
+}
+
+const MAX_COLLAPSE_URLS_PER_PAGE: usize = 200;
+
+#[derive(Default)]
+struct AdblockCosmeticState {
+    global_sheet: Option<Rc<UserStyleSheet>>,
+    global_customized: bool,
+    site_sheet: Option<Rc<UserStyleSheet>>,
+    current_host: Option<String>,
+}
+
+impl AdblockCosmeticState {
+    fn replace_sheet(
+        slot: &mut Option<Rc<UserStyleSheet>>,
+        ucm: &UserContentManager,
+        css: String,
+        origin_url: &str,
+    ) {
+        if let Some(old) = slot.take() {
+            ucm.remove_stylesheet(old);
+        }
+        if !css.is_empty()
+            && let Ok(url) = Url::parse(origin_url)
+        {
+            let sheet = Rc::new(UserStyleSheet::new(css, url));
+            ucm.add_stylesheet(sheet.clone());
+            *slot = Some(sheet);
+        }
+    }
+
+    fn reload_all(&mut self, ucm: &UserContentManager, engine: &AdblockEngine) {
+        let host = self.current_host.clone();
+        let (global_css, customized) = match host.as_deref() {
+            Some(h) if engine.has_domain_cosmetic_exceptions(h) => {
+                (engine.global_cosmetic_css_for_host(h), true)
+            }
+            _ => (engine.cosmetic_css(), false),
+        };
+        Self::replace_sheet(
+            &mut self.global_sheet,
+            ucm,
+            global_css,
+            "about:adblock-cosmetic",
+        );
+        self.global_customized = customized;
+
+        let site_css = host
+            .as_deref()
+            .map(|h| engine.site_cosmetic_css_for_host(h))
+            .unwrap_or_default();
+        Self::replace_sheet(
+            &mut self.site_sheet,
+            ucm,
+            site_css,
+            "about:adblock-cosmetic-site",
+        );
+    }
+
+    fn update_for_url(&mut self, ucm: &UserContentManager, engine: &AdblockEngine, url: &str) {
+        let next_host = extract_host_owned(url);
+        if next_host == self.current_host {
+            return;
+        }
+        self.current_host = next_host.clone();
+
+        let needs_custom_global = next_host
+            .as_deref()
+            .is_some_and(|h| engine.has_domain_cosmetic_exceptions(h));
+        if needs_custom_global {
+            if let Some(h) = next_host.as_deref() {
+                Self::replace_sheet(
+                    &mut self.global_sheet,
+                    ucm,
+                    engine.global_cosmetic_css_for_host(h),
+                    "about:adblock-cosmetic",
+                );
+                self.global_customized = true;
+            }
+        } else if self.global_customized {
+            Self::replace_sheet(
+                &mut self.global_sheet,
+                ucm,
+                engine.cosmetic_css(),
+                "about:adblock-cosmetic",
+            );
+            self.global_customized = false;
+        }
+
+        let site_css = next_host
+            .as_deref()
+            .map(|h| engine.site_cosmetic_css_for_host(h))
+            .unwrap_or_default();
+        Self::replace_sheet(
+            &mut self.site_sheet,
+            ucm,
+            site_css,
+            "about:adblock-cosmetic-site",
+        );
+    }
+}
+
+#[derive(Default)]
+struct CollapseQueue {
+    seen: HashSet<String>,
+    pending: Vec<String>,
+    all_blocked: Vec<String>,
+    flush_all: bool,
+}
+
+impl CollapseQueue {
+    fn reset(&mut self) {
+        self.seen.clear();
+        self.pending.clear();
+        self.all_blocked.clear();
+        self.flush_all = false;
+    }
+
+    fn push(&mut self, url: String) {
+        if self.seen.len() < MAX_COLLAPSE_URLS_PER_PAGE && self.seen.insert(url.clone()) {
+            self.pending.push(url.clone());
+            self.all_blocked.push(url);
+        }
+    }
+
+    fn schedule_final_sweep(&mut self) {
+        if !self.all_blocked.is_empty() {
+            self.flush_all = true;
+        }
+    }
+
+    fn take_batch(&mut self) -> Vec<String> {
+        if self.flush_all {
+            self.flush_all = false;
+            self.pending.clear();
+            return self.all_blocked.clone();
+        }
+        std::mem::take(&mut self.pending)
+    }
 }
 
 /// State tracking auxiliary popup WebViews and the id of the main one.
@@ -279,6 +429,7 @@ struct PendingState {
 }
 
 impl ServoWebViewDelegate {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rendering_context: Rc<dyn RenderingContext>,
         event_pipe: EventPipe,
@@ -287,6 +438,9 @@ impl ServoWebViewDelegate {
         visible: Rc<Cell<bool>>,
         dirty_while_hidden: Rc<Cell<bool>>,
         adblock: Rc<RefCell<AdblockEngine>>,
+        user_content_manager: Rc<UserContentManager>,
+        adblock_cosmetic: Rc<RefCell<AdblockCosmeticState>>,
+        collapse_queue: Rc<RefCell<CollapseQueue>>,
     ) -> Self {
         Self {
             rendering_context,
@@ -300,7 +454,17 @@ impl ServoWebViewDelegate {
             visible,
             dirty_while_hidden,
             adblock,
+            user_content_manager,
+            adblock_cosmetic,
+            collapse_queue,
         }
+    }
+
+    fn update_site_cosmetics(&self, url: &str) {
+        let engine = self.adblock.borrow();
+        self.adblock_cosmetic
+            .borrow_mut()
+            .update_for_url(&self.user_content_manager, &engine, url);
     }
 
     fn paint_and_send_frame(&self, webview: &WebView) {
@@ -332,20 +496,29 @@ impl ServoWebViewDelegate {
 
 impl WebViewDelegate for ServoWebViewDelegate {
     fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
-        let blocked = {
+        let (req_url, is_main_frame, dest_str, decision) = {
             let engine = self.adblock.borrow();
             let req = load.request();
-            engine.should_block(
+            let dest = format!("{:?}", req.destination);
+            let decision = engine.check_request(
                 req.url.as_str(),
                 req.referrer_url.as_ref().map(|u| u.as_str()),
-                &format!("{:?}", req.destination),
+                &dest,
                 req.is_for_main_frame,
-            )
+            );
+            (req.url.clone(), req.is_for_main_frame, dest, decision)
         };
-        if blocked {
-            let url = load.request().url.clone();
-            log::debug!("Adblock blocked resource: {url}");
-            let response = embedder_traits::WebResourceResponse::new(url.into_url());
+        if is_main_frame {
+            self.collapse_queue.borrow_mut().reset();
+            self.update_site_cosmetics(req_url.as_str());
+            return;
+        }
+        if decision.blocked {
+            log::debug!("Adblock blocked resource: {req_url}");
+            if decision.collapse && is_collapsible_destination(&dest_str) {
+                self.collapse_queue.borrow_mut().push(req_url.to_string());
+            }
+            let response = embedder_traits::WebResourceResponse::new(req_url.into_url());
             load.intercept(response).cancel();
         }
     }
@@ -405,6 +578,7 @@ impl WebViewDelegate for ServoWebViewDelegate {
     }
 
     fn notify_url_changed(&self, _webview: WebView, url: Url) {
+        self.update_site_cosmetics(url.as_str());
         let event = ServoEvent {
             event: Some(servo_event::Event::UrlChanged(UrlChanged {
                 url: url.to_string(),
@@ -423,6 +597,9 @@ impl WebViewDelegate for ServoWebViewDelegate {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            self.collapse_queue.borrow_mut().schedule_final_sweep();
+        }
         // Use the current URL of the webview as the payload; it may be `None`
         // very early in a load, in which case we send an empty string.
         let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
@@ -1044,6 +1221,8 @@ pub fn run() {
     let visible = Rc::new(Cell::new(true));
     let dirty_while_hidden = Rc::new(Cell::new(false));
     let adblock = Rc::new(RefCell::new(AdblockEngine::new()));
+    let adblock_cosmetic = Rc::new(RefCell::new(AdblockCosmeticState::default()));
+    let collapse_queue = Rc::new(RefCell::new(CollapseQueue::default()));
     let delegate = Rc::new(ServoWebViewDelegate::new(
         rendering_context.clone(),
         event_pipe.clone(),
@@ -1052,6 +1231,9 @@ pub fn run() {
         visible.clone(),
         dirty_while_hidden.clone(),
         adblock.clone(),
+        user_content_manager.clone(),
+        adblock_cosmetic.clone(),
+        collapse_queue.clone(),
     ));
 
     let webview = WebViewBuilder::new(&servo, rendering_context)
@@ -1064,7 +1246,6 @@ pub fn run() {
     // not provide natively (it only supports removal by individual handle).
     let mut user_scripts: Vec<Rc<UserScript>> = Vec::new();
     let mut user_style_sheets: Vec<Rc<UserStyleSheet>> = Vec::new();
-    let mut adblock_style_sheet: Option<Rc<UserStyleSheet>> = None;
 
     // Outstanding round-trip test requests (Task 5 primitive). Real delegate
     // features store their Servo request objects in analogous maps.
@@ -1382,23 +1563,15 @@ pub fn run() {
                 }
                 servo_action::Action::SetAdblockDir(set_adblock) => {
                     let engine = AdblockEngine::load_from_dir(Path::new(&set_adblock.path));
-                    let css = engine.cosmetic_css();
                     log::info!(
                         "Loaded {} adblock rules from {}",
                         engine.rule_count(),
                         set_adblock.path
                     );
+                    adblock_cosmetic
+                        .borrow_mut()
+                        .reload_all(&user_content_manager, &engine);
                     *adblock.borrow_mut() = engine;
-                    if let Some(old) = adblock_style_sheet.take() {
-                        user_content_manager.remove_stylesheet(old);
-                    }
-                    if !css.is_empty()
-                        && let Ok(url) = Url::parse("about:adblock-cosmetic")
-                    {
-                        let sheet = Rc::new(UserStyleSheet::new(css, url));
-                        user_content_manager.add_stylesheet(sheet.clone());
-                        adblock_style_sheet = Some(sheet);
-                    }
                 }
                 servo_action::Action::Response(response) => {
                     let request_id = response.request_id;
@@ -1491,6 +1664,12 @@ pub fn run() {
             wake_pending.store(false, Ordering::Release);
             servo.spin_event_loop();
         }
+        // Collapse any newly blocked `<img>`/`<iframe>`/`<object>`/`<embed>` elements in one batch.
+        let collapse_batch = collapse_queue.borrow_mut().take_batch();
+        if let Some(script) = collapse_blocked_elements_script(&collapse_batch) {
+            webview.evaluate_javascript(script, |_result| {});
+            need_spin = true;
+        }
         if repaint_after_spin && visible.get() {
             delegate.paint_and_send_frame(&webview);
         }
@@ -1535,7 +1714,12 @@ pub fn run() {
     popups.aux.borrow_mut().clear();
     drop(user_scripts);
     drop(user_style_sheets);
-    drop(adblock_style_sheet);
+    {
+        let mut cosmetic = adblock_cosmetic.borrow_mut();
+        cosmetic.global_sheet = None;
+        cosmetic.site_sheet = None;
+    }
+    drop(adblock_cosmetic);
     drop(webview);
     drop(user_content_manager);
     drop(delegate);
